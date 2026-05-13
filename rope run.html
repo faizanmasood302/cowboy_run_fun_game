@@ -1,0 +1,1204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>ROPE RUN – v2.0</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{
+  background:#000;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;
+  min-height:100vh;font-family:'Courier New',monospace;
+  user-select:none;overflow:hidden;
+}
+#shell{
+  position:relative;background:#1d2b53;
+  border:4px solid #29adff;
+  box-shadow:0 0 0 2px #000, 0 0 40px #29adff44;
+  display:flex;flex-direction:column;align-items:center;padding:8px;gap:4px;
+}
+#cart-label{color:#29adff;font-size:9px;letter-spacing:3px;text-transform:uppercase;
+  opacity:0.7;align-self:flex-start;padding-left:2px;}
+canvas{image-rendering:pixelated;image-rendering:crisp-edges;display:block;cursor:crosshair;}
+#btn-row{display:flex;gap:8px;margin-top:2px;}
+.gbtn{background:#29adff22;border:1px solid #29adff66;color:#29adff;font-size:9px;
+  font-family:'Courier New',monospace;letter-spacing:1px;padding:3px 10px;
+  cursor:pointer;text-transform:uppercase;}
+.gbtn:hover{background:#29adff44}
+#hint{color:#29adff88;font-size:8px;letter-spacing:1px;margin-top:2px}
+</style>
+</head>
+<body>
+<div id="shell">
+  <div id="cart-label">🎮 ROPE RUN v2.0 · COWBOY ESCAPE</div>
+  <canvas id="c" width="128" height="128"></canvas>
+  <div id="btn-row">
+    <button class="gbtn" id="btnSfx">♪ SFX ON</button>
+    <button class="gbtn" id="btnMenu">↩ MENU</button>
+  </div>
+  <div id="hint">ARROWS·SPACE JUMP·ESC PAUSE·TAB MAP·Z CONFIRM</div>
+</div>
+
+<script>
+// ============================================================
+//  GODOT-INSPIRED ENGINE  128x128  16-colour  v1.2
+//
+//  BUG FIXES vs v1.1:
+//   [1] Ropers only fire when player is within activation range
+//   [2] Lasso out-of-bounds uses world-space dist, not screen clip
+//   [3] Camera lerps smoothly (no snap on hit/bounce)
+//   [4] Rope & retract speeds use consistent dt scaling
+//   [5] Wall collision box matches exact 8x20 player sprite size
+//   [6] sfxYeehaw only plays for on-screen ropers
+//   [7] Progress bar dot tracks correctly (up = more progress)
+//   [8] waveMapIndex() now properly cycles all 6 maps
+//   [9] Dirt texture modulo always produces positive values
+//  [10] globalFrame never resets so crowd animation is continuous
+// ============================================================
+
+const C   = document.getElementById('c');
+const ctx = C.getContext('2d');
+const SCALE = 4;
+C.style.width  = (128*SCALE)+'px';
+C.style.height = (128*SCALE)+'px';
+
+// Godot-style palette
+const PAL = [
+  '#000000','#1d2b53','#7e2553','#008751',
+  '#ab5236','#5f574f','#c2c3c7','#fff1e8',
+  '#ff004d','#ffa300','#ffec27','#00e436',
+  '#29adff','#83769c','#ff77a8','#ffccaa'
+];
+const BLACK=0,DARK_BLUE=1,DARK_PURPLE=2,DARK_GREEN=3,
+      BROWN=4,DARK_GREY=5,GREY=6,WHITE=7,
+      RED=8,ORANGE=9,YELLOW=10,GREEN=11,
+      BLUE=12,INDIGO=13,PINK=14,PEACH=15;
+
+const imgd = ctx.createImageData(128,128);
+const buf  = imgd.data;
+const PRGB = PAL.map(h=>[parseInt(h.slice(1,3),16),parseInt(h.slice(3,5),16),parseInt(h.slice(5,7),16)]);
+
+function pset(x,y,c){
+  x=x|0; y=y|0;
+  if(x<0||x>127||y<0||y>127) return;
+  const i=(y*128+x)*4, r=PRGB[c&15];
+  buf[i]=r[0]; buf[i+1]=r[1]; buf[i+2]=r[2]; buf[i+3]=255;
+}
+function cls(c=0){
+  const r=PRGB[c&15];
+  for(let i=0;i<128*128*4;i+=4){buf[i]=r[0];buf[i+1]=r[1];buf[i+2]=r[2];buf[i+3]=255;}
+}
+function rect(x1,y1,x2,y2,c){
+  for(let x=x1;x<=x2;x++){pset(x,y1,c);pset(x,y2,c);}
+  for(let y=y1;y<=y2;y++){pset(x1,y,c);pset(x2,y,c);}
+}
+function rectfill(x1,y1,x2,y2,c){
+  for(let y=y1;y<=y2;y++) for(let x=x1;x<=x2;x++) pset(x,y,c);
+}
+function line(x1,y1,x2,y2,c){
+  x1=x1|0;y1=y1|0;x2=x2|0;y2=y2|0;
+  let dx=Math.abs(x2-x1),dy=Math.abs(y2-y1),sx=x1<x2?1:-1,sy=y1<y2?1:-1,err=dx-dy;
+  for(;;){
+    pset(x1,y1,c); if(x1===x2&&y1===y2) break;
+    const e2=2*err;
+    if(e2>-dy){err-=dy;x1+=sx;} if(e2<dx){err+=dx;y1+=sy;}
+  }
+}
+function print8(str,x,y,c){
+  const F={
+    'A':[[1,1,1],[1,0,1],[1,1,1],[1,0,1],[1,0,1]],'B':[[1,1,0],[1,0,1],[1,1,0],[1,0,1],[1,1,0]],
+    'C':[[1,1,1],[1,0,0],[1,0,0],[1,0,0],[1,1,1]],'D':[[1,1,0],[1,0,1],[1,0,1],[1,0,1],[1,1,0]],
+    'E':[[1,1,1],[1,0,0],[1,1,0],[1,0,0],[1,1,1]],'F':[[1,1,1],[1,0,0],[1,1,0],[1,0,0],[1,0,0]],
+    'G':[[1,1,1],[1,0,0],[1,0,1],[1,0,1],[1,1,1]],'H':[[1,0,1],[1,0,1],[1,1,1],[1,0,1],[1,0,1]],
+    'I':[[1,1,1],[0,1,0],[0,1,0],[0,1,0],[1,1,1]],'J':[[0,0,1],[0,0,1],[0,0,1],[1,0,1],[1,1,1]],
+    'K':[[1,0,1],[1,0,1],[1,1,0],[1,0,1],[1,0,1]],'L':[[1,0,0],[1,0,0],[1,0,0],[1,0,0],[1,1,1]],
+    'M':[[1,0,1],[1,1,1],[1,1,1],[1,0,1],[1,0,1]],'N':[[1,0,1],[1,1,1],[1,1,1],[1,1,1],[1,0,1]],
+    'O':[[1,1,1],[1,0,1],[1,0,1],[1,0,1],[1,1,1]],'P':[[1,1,1],[1,0,1],[1,1,1],[1,0,0],[1,0,0]],
+    'Q':[[1,1,0],[1,0,1],[1,0,1],[1,1,0],[0,1,1]],'R':[[1,1,0],[1,0,1],[1,1,0],[1,0,1],[1,0,1]],
+    'S':[[0,1,1],[1,0,0],[0,1,0],[0,0,1],[1,1,0]],'T':[[1,1,1],[0,1,0],[0,1,0],[0,1,0],[0,1,0]],
+    'U':[[1,0,1],[1,0,1],[1,0,1],[1,0,1],[1,1,1]],'V':[[1,0,1],[1,0,1],[1,0,1],[1,0,1],[0,1,0]],
+    'W':[[1,0,1],[1,0,1],[1,1,1],[1,1,1],[1,0,1]],'X':[[1,0,1],[1,0,1],[0,1,0],[1,0,1],[1,0,1]],
+    'Y':[[1,0,1],[1,0,1],[0,1,0],[0,1,0],[0,1,0]],'Z':[[1,1,1],[0,0,1],[0,1,0],[1,0,0],[1,1,1]],
+    '0':[[1,1,1],[1,0,1],[1,0,1],[1,0,1],[1,1,1]],'1':[[0,1,0],[1,1,0],[0,1,0],[0,1,0],[1,1,1]],
+    '2':[[1,1,1],[0,0,1],[0,1,0],[1,0,0],[1,1,1]],'3':[[1,1,1],[0,0,1],[0,1,1],[0,0,1],[1,1,1]],
+    '4':[[1,0,1],[1,0,1],[1,1,1],[0,0,1],[0,0,1]],'5':[[1,1,1],[1,0,0],[1,1,1],[0,0,1],[1,1,0]],
+    '6':[[0,1,1],[1,0,0],[1,1,1],[1,0,1],[1,1,1]],'7':[[1,1,1],[0,0,1],[0,1,0],[0,1,0],[0,1,0]],
+    '8':[[1,1,1],[1,0,1],[1,1,1],[1,0,1],[1,1,1]],'9':[[1,1,1],[1,0,1],[1,1,1],[0,0,1],[0,1,0]],
+    ' ':[[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0]],'!':[[0,1,0],[0,1,0],[0,1,0],[0,0,0],[0,1,0]],
+    ':':[[0,0,0],[0,1,0],[0,0,0],[0,1,0],[0,0,0]],'-':[[0,0,0],[0,0,0],[1,1,1],[0,0,0],[0,0,0]],
+    '/':[[0,0,1],[0,0,1],[0,1,0],[1,0,0],[1,0,0]],'.':[[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,1,0]],
+    '♥':[[0,0,0],[1,0,1],[1,1,1],[0,1,0],[0,0,0]],'★':[[0,1,0],[1,1,1],[0,1,0],[1,0,1],[0,0,0]],
+    '#':[[1,0,1],[1,1,1],[1,0,1],[1,1,1],[1,0,1]],'+':[[0,1,0],[0,1,0],[1,1,1],[0,1,0],[0,1,0]],
+  };
+  for(let i=0;i<str.length;i++){
+    const g=F[str[i].toUpperCase()]||F[' '];
+    for(let row=0;row<5;row++) for(let col=0;col<3;col++) if(g[row][col]) pset(x+i*4+col,y+row,c);
+  }
+}
+function flush(){ ctx.putImageData(imgd,0,0); }
+
+// ── Audio ────────────────────────────────────────────────────
+let audioCtx=null, sfxOn=true;
+function ensureAudio(){ if(!audioCtx) audioCtx=new(window.AudioContext||window.webkitAudioContext)(); }
+function beep(freq,dur,type='square',vol=0.15,delay=0){
+  if(!sfxOn||!audioCtx) return;
+  const o=audioCtx.createOscillator(), g=audioCtx.createGain();
+  o.connect(g); g.connect(audioCtx.destination);
+  o.type=type; o.frequency.value=freq;
+  g.gain.setValueAtTime(vol,audioCtx.currentTime+delay);
+  g.gain.exponentialRampToValueAtTime(0.001,audioCtx.currentTime+delay+dur);
+  o.start(audioCtx.currentTime+delay); o.stop(audioCtx.currentTime+delay+dur+0.01);
+}
+function sfxCaught(){ if(!sfxOn||!audioCtx)return; [220,185,160,130].forEach((f,i)=>beep(f,0.15,'sawtooth',0.2,i*0.1)); }
+function sfxYeehaw(){ [330,440,550,660,550,440].forEach((f,i)=>beep(f,0.1,'square',0.18,i*0.07)); }
+function sfxStep(){ beep(80+Math.random()*20,0.04,'square',0.05); }
+function sfxWin(){ [440,550,660,880,660,880,1100].forEach((f,i)=>beep(f,0.12,'square',0.2,i*0.09)); }
+function sfxMenuMove(){ beep(330,0.04,'square',0.08); }
+function sfxMenuSelect(){ [440,550,660].forEach((f,i)=>beep(f,0.08,'square',0.15,i*0.05)); }
+function sfxWaveIntro(){ [220,330,440,550,660].forEach((f,i)=>beep(f,0.1,'square',0.18,i*0.07)); }
+function sfxGameOver(){ [440,330,220,165,110].forEach((f,i)=>beep(f,0.18,'sawtooth',0.25,i*0.15)); }
+
+let crowdNodes=[];
+function startCrowd(){
+  if(!sfxOn||!audioCtx) return; stopCrowd();
+  const b=audioCtx.createBuffer(1,audioCtx.sampleRate*2,audioCtx.sampleRate);
+  const d=b.getChannelData(0); for(let i=0;i<d.length;i++) d[i]=(Math.random()*2-1)*0.3;
+  const src=audioCtx.createBufferSource(), filt=audioCtx.createBiquadFilter(), g=audioCtx.createGain();
+  filt.type='bandpass'; filt.frequency.value=400; filt.Q.value=0.5; g.gain.value=0.04;
+  src.buffer=b; src.loop=true;
+  src.connect(filt); filt.connect(g); g.connect(audioCtx.destination);
+  src.start(); crowdNodes=[src,filt,g];
+}
+function stopCrowd(){ crowdNodes.forEach(n=>{try{n.stop?n.stop():n.disconnect()}catch(e){}}); crowdNodes=[]; }
+function cheerBurst(){ if(!sfxOn||!audioCtx)return; for(let i=0;i<5;i++) beep(300+Math.random()*400,0.08,'square',0.06,i*0.03); }
+setInterval(()=>{ if(state==='game'&&sfxOn) cheerBurst(); },2200);
+
+// ── Sprites ──────────────────────────────────────────────────
+// Player: 8px wide (x..x+7), 20px tall (y..y+19) — FIX 5
+const PLAYER_W=8, PLAYER_H=20;
+
+function drawPlayer(x,y,wframe,invincible){
+  x=x|0; y=y|0;
+  const blink = invincible && Math.floor(invTimer/6)%2===0;
+  const hatColor = blink ? RED : BLACK;
+  const pantColor = blink ? RED : DARK_BLUE;
+  const shoeColor = blink ? RED : BROWN;
+  const armColor = blink ? RED : RED;
+  // hat
+  rectfill(x+1,y,x+6,y,hatColor); rectfill(x,y+1,x+7,y+2,hatColor); pset(x+3,y,DARK_GREY);
+  // hair + face
+  rectfill(x+1,y+3,x+6,y+3,BROWN); rectfill(x+1,y+4,x+6,y+7,PEACH);
+  pset(x+2,y+5,BLACK); pset(x+5,y+5,BLACK); pset(x+3,y+7,BROWN); pset(x+4,y+7,BROWN);
+  // shirt + belt
+  rectfill(x+1,y+8,x+6,y+12,RED); rectfill(x+1,y+13,x+6,y+13,BROWN);
+  pset(x+3,y+13,YELLOW); pset(x+4,y+13,YELLOW);
+  // legs y+14..y+19
+  rectfill(x+1,y+14,x+3,y+18,pantColor); rectfill(x+4,y+14,x+6,y+18,pantColor);
+  const ls=wframe%2===0;
+  if(ls){pset(x+1,y+19,shoeColor);pset(x+2,y+19,shoeColor);pset(x+5,y+18,shoeColor);pset(x+6,y+18,shoeColor);}
+  else  {pset(x+1,y+18,shoeColor);pset(x+2,y+18,shoeColor);pset(x+5,y+19,shoeColor);pset(x+6,y+19,shoeColor);}
+  // arms
+  rectfill(x,y+8,x,y+11,armColor); rectfill(x+7,y+8,x+7,y+11,armColor);
+  pset(x,y+12,PEACH); pset(x+7,y+12,PEACH);
+}
+
+function drawRoper(x,y,col,armUp,flip){
+  x=x|0; y=y|0;
+  const sh=flip?-1:1, ox=flip?7:0;
+  rectfill(x+ox-sh*1,y,x+ox-sh*(-6),y,DARK_GREY);
+  rectfill(x+ox-sh*(-1),y+1,x+ox-sh*(-6),y+2,DARK_GREY);
+  rectfill(x+1,y+3,x+6,y+6,PEACH);
+  pset(x+2,y+4,BLACK); pset(x+5,y+4,BLACK);
+  pset(x+2,y+6,DARK_GREY); pset(x+4,y+6,DARK_GREY); pset(x+6,y+6,DARK_GREY);
+  rectfill(x+1,y+7,x+6,y+11,col); rectfill(x+1,y+12,x+6,y+12,BROWN);
+  rectfill(x+1,y+13,x+3,y+17,DARK_BLUE); rectfill(x+4,y+13,x+6,y+17,DARK_BLUE);
+  pset(x+1,y+18,BROWN);pset(x+2,y+18,BROWN);pset(x+5,y+18,BROWN);pset(x+6,y+18,BROWN);
+  if(armUp){
+    pset(x+(flip?0:7),y+5,col); pset(x+(flip?0:7),y+4,col);
+    pset(x+(flip?-1:8),y+3,col); pset(x+(flip?-1:8),y+2,PEACH);
+  } else {
+    pset(x+(flip?0:7),y+7,col); pset(x+(flip?0:7),y+8,col); pset(x+(flip?0:7),y+9,col);
+  }
+  pset(x+(flip?7:0),y+8,col); pset(x+(flip?7:0),y+9,col);
+}
+
+function drawCrowdFigure(x,y,col){
+  pset(x+1,y,BROWN);pset(x+2,y,BROWN);
+  rectfill(x,y+1,x+3,y+1,DARK_GREY);
+  pset(x+1,y+2,PEACH);pset(x+2,y+2,PEACH);
+  rectfill(x,y+3,x+3,y+4,col);
+  pset(x,y+5,DARK_BLUE);pset(x+1,y+5,DARK_BLUE);pset(x+2,y+5,DARK_BLUE);pset(x+3,y+5,DARK_BLUE);
+}
+
+// ── World ────────────────────────────────────────────────────
+const WORLD_H = 900;
+const FINISH_Y = 40;
+const SPAWN_Y  = WORLD_H - 40;
+
+// FIX 3: lerped camera
+let camY=0, camYTarget=0;
+const CAM_LERP = 0.13;
+const ROPE_DT_SCALE = 6;
+
+// FIX 10: never-resetting frame counter for crowd animation
+let globalFrame = 0;
+
+// ── State ────────────────────────────────────────────────────
+// States: 'attract'|'menu'|'diffconfirm'|'waveintro'|'game'|'pause'|'gameover'|'score'|'hiscore'
+let state='attract';
+let level=0, wave=0, score=0, lives=3, won=false, currentMap=0, mapSel=0, mapMenuActive=false;
+let px_=60, py_=SPAWN_Y, pvx=0, pvy=0;
+const PSPEED=[1.5,1.9,2.4];
+const PLAY_LEFT=20, PLAY_RIGHT=108;
+let invTimer=0, stepTimer=0, pframe=0, jumpY=0, jumpV=0;
+const JUMP_FORCE=4.4;
+const JUMP_GRAVITY=0.28;
+
+// ── Phase timers & extra state ────────────────────────────────
+let attractTimer=0, attractPage=0;
+let diffConfirmTimer=0;
+let waveIntroTimer=0;
+let gameOverTimer=0;
+let pauseBlinkTimer=0;
+let hiScoreTimer=0;
+let playerDeadAnim=0;
+let winCelebTimer=0;
+
+// ── High score ────────────────────────────────────────────────
+let hiScore=0;
+let hiScoreEntry=false;
+let hiName=['A','A','A'];
+let hiCursor=0;
+const ALPHA='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.!';
+
+// ── Boss wave ─────────────────────────────────────────────────
+const BOSS_WAVE_INTERVAL=5;
+let isBossWave=false;
+const MAX_WAVES=10; // complete the game after 10 waves
+
+// ── Maps ─────────────────────────────────────────────────────
+const MAPS=[
+  { name:'OPEN FIELD', walls:[], ropers:[{x:18,col:ORANGE,flip:false},{x:110,col:GREEN,flip:true}]},
+  { name:'ZIGZAG', walls:[
+      {x1:18, x2:72, col:BROWN},   // blocks LEFT+CENTER, gap on RIGHT (x72-108)
+      {x1:55, x2:109,col:BROWN},   // blocks CENTER+RIGHT, gap on LEFT (x18-55)
+      {x1:18, x2:70, col:BROWN},   // blocks LEFT+CENTER, gap on RIGHT
+      {x1:58, x2:109,col:BROWN},   // blocks CENTER+RIGHT, gap on LEFT
+      {x1:18, x2:68, col:BROWN},   // blocks LEFT+CENTER, gap on RIGHT (tightest)
+    ],
+    ropers:[{x:18,col:ORANGE,flip:false},{x:110,col:GREEN,flip:true},{x:18,col:PINK,flip:false}]},
+  { name:'THE PILLAR', walls:[{x1:46,x2:52,col:DARK_GREY},{x1:30,x2:36,col:DARK_GREY},{x1:70,x2:76,col:DARK_GREY},{x1:40,x2:46,col:DARK_GREY},{x1:64,x2:70,col:DARK_GREY}],
+    ropers:[{x:18,col:ORANGE,flip:false},{x:110,col:GREEN,flip:true},{x:18,col:PINK,flip:false},{x:110,col:INDIGO,flip:true}]},
+  { name:'RIVER RUN', walls:[{x1:18,x2:34,col:BLUE},{x1:60,x2:94,col:BLUE},{x1:18,x2:28,col:BLUE},{x1:64,x2:104,col:BLUE},{x1:22,x2:42,col:BLUE}],
+    ropers:[{x:18,col:ORANGE,flip:false},{x:110,col:GREEN,flip:true},{x:18,col:PINK,flip:false}]},
+  { name:'CANYON', walls:[{x1:18,x2:48,col:RED},{x1:78,x2:110,col:RED},{x1:24,x2:54,col:RED},{x1:72,x2:102,col:RED},{x1:18,x2:46,col:RED}],
+    ropers:[{x:18,col:ORANGE,flip:false},{x:110,col:GREEN,flip:true},{x:18,col:PINK,flip:false},{x:110,col:INDIGO,flip:true},{x:62,col:YELLOW,flip:false}]},
+];
+
+let wallRects=[], ropers=[];
+
+// FIX 8: use selected map directly, cycle maps each wave
+function waveMapIndex(){ return (mapSel + wave) % MAPS.length; }
+function waveSpinDelay(){ return Math.max(60, 220-wave*20); }
+function waveRopeSpeed(){ return Math.min(0.55+wave*0.04 + (level===2?0.1:0) + (isBossWave?0.2:0), 1.3); }
+function waveRetractSpd(){ return 0.9; }
+function waveRoperCount(){ return Math.min([2,3,5][Math.min(level,2)]+Math.floor(wave/2)+(isBossWave?2:0), 7); }
+
+// FIX 1: ropers only activate within this world-space radius
+const ACTIVATION_DIST = 190;
+
+function initRopers(){
+  const mapDef=MAPS[currentMap], count=waveRoperCount();
+  const span=WORLD_H-FINISH_Y-80, allCols=[ORANGE,GREEN,PINK,INDIGO,RED,YELLOW,BLUE];
+
+  // Walls spread evenly across world
+  wallRects=mapDef.walls.map((w,i)=>{
+    const segH=span/Math.max(mapDef.walls.length,1);
+    const by=FINISH_Y+60+i*segH;
+    return {x1:w.x1, y1:by|0, x2:w.x2, y2:(by+28)|0, col:w.col};
+  });
+
+  // Build roper defs
+  const defs=[];
+  for(let i=0;i<count;i++){
+    if(i<mapDef.ropers.length) defs.push({...mapDef.ropers[i]});
+    else { const s=i%2===0; defs.push({x:s?18:110, col:allCols[i%7], flip:!s}); }
+  }
+
+  ropers=defs.map((def,i)=>{
+    const segH=span/Math.max(count,1);
+    const wy=FINISH_Y+80+i*segH+Math.random()*(segH*0.35);
+    const isBoss=isBossWave&&i===0; // first roper is boss roper
+    return {
+      ...def, y:wy,
+      isBoss,
+      col: isBoss ? RED : def.col,
+      spinAngle:Math.random()*Math.PI*2,
+      spinTimer:Math.floor(20+Math.random()*waveSpinDelay()*0.6),
+      lassoMode:'spin',
+      ropeX:def.x+(def.flip?-2:9), ropeY:wy+3,
+      ropeVX:0, ropeVY:0,
+    };
+  });
+}
+
+// FIX 5: collision uses exact 8x20 player bounding box
+function collidesWall(nx,ny){
+  for(const w of wallRects)
+    if(nx+PLAYER_W-1>=w.x1 && nx<=w.x2 && ny+PLAYER_H-1>=w.y1 && ny<=w.y2) return true;
+  return false;
+}
+
+// ── Input ────────────────────────────────────────────────────
+const keys={};
+document.addEventListener('keydown',e=>{ keys[e.key]=true; e.preventDefault(); ensureAudio(); });
+document.addEventListener('keyup',e=>{ keys[e.key]=false; });
+
+// ── Helpers ──────────────────────────────────────────────────
+const LEVEL_NAMES=['EASY','MEDIUM','HARD'];
+function scoreStr(s){ return ('00000'+(Math.max(0,s|0))).slice(-5); }
+function safeRepeat(ch,n){ return ch.repeat(Math.max(0,Math.min(n,10))); }
+function climbProgress(){ return Math.max(0,Math.min(1,(SPAWN_Y-py_)/(SPAWN_Y-FINISH_Y))); }
+function tryJump(){ if(jumpY===0){ jumpV=-JUMP_FORCE; jumpY=-1; sfxStep(); }}
+
+// ── Loop ─────────────────────────────────────────────────────
+let lastT=0;
+function tick(t){
+  const dt=Math.min((t-lastT)/16.67, 3); lastT=t;
+  globalFrame++;
+  if(state==='attract')     updateAttract();
+  else if(state==='menu')       updateMenu();
+  else if(state==='diffconfirm') updateDiffConfirm();
+  else if(state==='waveintro')  updateWaveIntro();
+  else if(state==='game')       updateGame(dt);
+  else if(state==='pause')      updatePause();
+  else if(state==='gameover')   updateGameOver();
+  else if(state==='score')      updateScore();
+  else if(state==='hiscore')    updateHiScore();
+  else if(state==='gamecomplete') updateGameComplete();
+  draw(); flush();
+  requestAnimationFrame(tick);
+}
+
+// ── Attract update ───────────────────────────────────────────
+function updateAttract(){
+  attractTimer++;
+  if(attractTimer>240){ attractTimer=0; attractPage=(attractPage+1)%2; }
+  if(keys['Enter']||keys[' ']||keys['z']||keys['x']){
+    keys['Enter']=keys[' ']=keys['z']=keys['x']=false;
+    ensureAudio();
+    sfxMenuMove();
+    state='menu';
+  }
+}
+
+// ── Menu update ──────────────────────────────────────────────
+let menuSel=0;
+function updateMenu(){
+  if(keys['Tab']){ mapMenuActive=!mapMenuActive; keys['Tab']=false; sfxMenuMove(); }
+
+  if(mapMenuActive){
+    if(keys['ArrowUp'])  { mapSel=(mapSel+MAPS.length-1)%MAPS.length; keys['ArrowUp']=false; sfxMenuMove(); }
+    if(keys['ArrowDown']){ mapSel=(mapSel+1)%MAPS.length; keys['ArrowDown']=false; sfxMenuMove(); }
+    if(keys['Enter']||keys[' ']||keys['z']||keys['x']){
+      keys['Enter']=keys[' ']=keys['z']=keys['x']=false;
+      mapMenuActive=false; sfxMenuMove();
+    }
+    return;
+  }
+
+  if(keys['ArrowUp'])  { menuSel=(menuSel+2)%3; keys['ArrowUp']=false; sfxMenuMove(); }
+  if(keys['ArrowDown']){ menuSel=(menuSel+1)%3; keys['ArrowDown']=false; sfxMenuMove(); }
+  if(keys['Enter']||keys[' ']||keys['z']||keys['x']){
+    keys['Enter']=keys[' ']=keys['z']=keys['x']=false;
+    // go to difficulty confirm screen instead of directly starting
+    diffConfirmTimer=0;
+    state='diffconfirm';
+    level=menuSel;
+    sfxMenuSelect();
+  }
+  if(keys['Escape']){ keys['Escape']=false; state='attract'; attractTimer=0; }
+}
+
+// ── Game start ───────────────────────────────────────────────
+function startGame(lvl,keepWave=false){
+  level=lvl|0;
+  if(!keepWave){ wave=0; score=0; lives=3; }
+  isBossWave = (wave % BOSS_WAVE_INTERVAL === BOSS_WAVE_INTERVAL-1) && wave>0;
+  won=false; px_=60; py_=SPAWN_Y; pvx=0; pvy=0;
+  camYTarget=camY=WORLD_H-128;
+  invTimer=0; pframe=0; stepTimer=0; playerDeadAnim=0; winCelebTimer=0;
+  currentMap=waveMapIndex();
+  initRopers();
+  // Go to wave intro first
+  waveIntroTimer=0;
+  state='waveintro';
+  ensureAudio();
+  sfxWaveIntro();
+}
+
+// ── Game update ──────────────────────────────────────────────
+function updateGame(dt){
+  // Pause
+  if(keys['Escape']||keys['p']||keys['P']){ keys['Escape']=keys['p']=keys['P']=false; state='pause'; pauseBlinkTimer=0; return; }
+
+  if(invTimer>0) invTimer--;
+
+  // Move
+  pvx=0; pvy=0;
+  const sp=PSPEED[level];
+  if(keys['ArrowLeft'])  pvx=-sp;
+  if(keys['ArrowRight']) pvx= sp;
+  if(keys['ArrowUp'])    pvy=-sp;
+  if(keys['ArrowDown'])  pvy= sp;
+  if(pvx&&pvy){ pvx*=0.707; pvy*=0.707; }
+
+  const nx=px_+pvx*dt, ny=py_+pvy*dt;
+  if(!collidesWall(nx,py_)) px_=nx;
+  if(!collidesWall(px_,ny)) py_=ny;
+
+  if(px_<PLAY_LEFT)  px_=PLAY_LEFT;
+  if(px_>PLAY_RIGHT) px_=PLAY_RIGHT;
+  if(py_<FINISH_Y)   py_=FINISH_Y;
+  if(py_>WORLD_H-8)  py_=WORLD_H-8;
+
+  if(pvx||pvy){ stepTimer++; if(stepTimer%10===0){ pframe^=1; sfxStep(); } }
+
+  if((keys[' ']||keys['z']||keys['x']) && jumpY===0) tryJump();
+  if(jumpY<0||jumpV!==0){ jumpV += JUMP_GRAVITY*dt*ROPE_DT_SCALE; jumpY += jumpV*dt*ROPE_DT_SCALE; if(jumpY>0){ jumpY=0; jumpV=0; }}
+
+  if(globalFrame%30===0) score=(score|0)+1;
+
+  camYTarget=py_-80;
+  if(camYTarget<0) camYTarget=0;
+  if(camYTarget>WORLD_H-128) camYTarget=WORLD_H-128;
+  camY += (camYTarget-camY)*CAM_LERP;
+
+  // Win
+  if(py_<=FINISH_Y+4){
+    won=true;
+    score=(score|0)+(100*(wave+1))+(lives*50);
+    if(isBossWave) score+=500;
+    stopCrowd(); sfxWin();
+    winCelebTimer=120;
+    state='score';
+    return;
+  }
+
+  // Ropers
+  ropers.forEach(r=>{
+    r.spinAngle+=0.18;
+
+    if(r.lassoMode==='spin'){
+      r.spinTimer--;
+      r.ropeX=r.x+(r.flip?1:6); r.ropeY=r.y+3;
+
+      if(r.spinTimer<=0){
+        const pdx=px_+4-r.ropeX, pdy=py_+10-r.ropeY;
+        const pdist=Math.sqrt(pdx*pdx+pdy*pdy);
+        if(pdist<ACTIVATION_DIST){
+          const spd=waveRopeSpeed();
+          // Boss roper: zigzag — add perpendicular offset each fire
+          let vx=pdx/pdist*spd, vy=pdy/pdist*spd;
+          if(r.isBoss && Math.random()<0.5){ vx+=( Math.random()-0.5)*0.4; vy+=( Math.random()-0.5)*0.4; }
+          r.ropeVX=vx; r.ropeVY=vy;
+          r.lassoMode='fly';
+          const sY=r.y-camY;
+          if(sY>-30&&sY<145) sfxYeehaw();
+        } else {
+          r.spinTimer=waveSpinDelay()*0.3|0;
+        }
+      }
+    }
+    else if(r.lassoMode==='fly'){
+      r.ropeX+=r.ropeVX*dt*ROPE_DT_SCALE;
+      r.ropeY+=r.ropeVY*dt*ROPE_DT_SCALE;
+      r.spinAngle+=0.3;
+
+      const dx=r.ropeX-(px_+4), dy=r.ropeY-(py_+10);
+      if(Math.sqrt(dx*dx+dy*dy)<6&&invTimer<=0&&jumpY>=0){ hitPlayer(); r.lassoMode='retract'; }
+
+      const rdx=r.ropeX-r.x, rdy=r.ropeY-r.y;
+      if(r.ropeX<10||r.ropeX>118||Math.sqrt(rdx*rdx+rdy*rdy)>210) r.lassoMode='retract';
+    }
+    else{
+      const hx=r.x+(r.flip?1:6), hy=r.y+3;
+      const dx=hx-r.ropeX, dy=hy-r.ropeY, dist=Math.sqrt(dx*dx+dy*dy)||1;
+      const spd=waveRetractSpd()*dt*ROPE_DT_SCALE;
+      if(dist<spd+1){
+        r.ropeX=hx; r.ropeY=hy; r.lassoMode='spin';
+        r.spinTimer=waveSpinDelay()+(Math.random()*waveSpinDelay()*0.5|0);
+      } else {
+        r.ropeX+=dx/dist*spd; r.ropeY+=dy/dist*spd;
+      }
+    }
+  });
+}
+
+function hitPlayer(){
+  lives=Math.max(0,lives-1); invTimer=60; sfxCaught();
+  if(lives<=0){
+    won=false; stopCrowd();
+    playerDeadAnim=90;
+    gameOverTimer=0;
+    state='gameover';
+  }
+}
+
+// ── Diff confirm update ───────────────────────────────────────
+const DIFF_CONFIRM_DUR=80;
+function updateDiffConfirm(){
+  diffConfirmTimer++;
+  if(diffConfirmTimer>=DIFF_CONFIRM_DUR){
+    wave=0; score=0; lives=3;
+    startGame(level, false);
+  }
+  if(keys['Escape']){ keys['Escape']=false; state='menu'; }
+}
+
+// ── Wave intro update ─────────────────────────────────────────
+const WAVE_INTRO_DUR=120;
+function updateWaveIntro(){
+  waveIntroTimer++;
+  if(waveIntroTimer>=WAVE_INTRO_DUR){
+    state='game'; startCrowd();
+  }
+  if((keys[' ']||keys['z']||keys['x'])&&waveIntroTimer>20){
+    keys[' ']=keys['z']=keys['x']=false;
+    state='game'; startCrowd();
+  }
+}
+
+// ── Pause update ──────────────────────────────────────────────
+function updatePause(){
+  pauseBlinkTimer++;
+  if(keys['Escape']||keys['p']||keys['P']){ keys['Escape']=keys['p']=keys['P']=false; state='game'; }
+  if(keys['z']||keys['x']||keys['Enter']||keys[' ']){
+    // check if they pick quit (cursor on quit = 1)
+    if(pauseSel===1){ keys['z']=keys['x']=keys['Enter']=keys[' ']=false; stopCrowd(); wave=0; state='menu'; }
+    else { keys['z']=keys['x']=keys['Enter']=keys[' ']=false; state='game'; }
+  }
+  if(keys['ArrowUp']||keys['ArrowDown']){ pauseSel^=1; keys['ArrowUp']=keys['ArrowDown']=false; sfxMenuMove(); }
+}
+let pauseSel=0;
+
+// ── Game Over update ──────────────────────────────────────────
+const GAME_OVER_DUR=160;
+function updateGameOver(){
+  gameOverTimer++;
+  if(playerDeadAnim>0) playerDeadAnim--;
+  if(gameOverTimer>=GAME_OVER_DUR){
+    // check hi score
+    if(score>hiScore){
+      hiScore=score;
+      hiScoreEntry=true;
+      hiName=['A','A','A']; hiCursor=0;
+      state='hiscore';
+    } else {
+      state='menu';
+    }
+  }
+}
+
+// ── Hi Score entry update ─────────────────────────────────────
+function updateHiScore(){
+  hiScoreTimer++;
+  if(hiScoreEntry){
+    if(keys['ArrowUp']){
+      keys['ArrowUp']=false;
+      const i=ALPHA.indexOf(hiName[hiCursor]);
+      hiName[hiCursor]=ALPHA[(i+1)%ALPHA.length];
+      sfxMenuMove();
+    }
+    if(keys['ArrowDown']){
+      keys['ArrowDown']=false;
+      const i=ALPHA.indexOf(hiName[hiCursor]);
+      hiName[hiCursor]=ALPHA[(i+ALPHA.length-1)%ALPHA.length];
+      sfxMenuMove();
+    }
+    if(keys['ArrowRight']||keys['z']){
+      keys['ArrowRight']=keys['z']=false;
+      if(hiCursor<2) hiCursor++;
+      else { hiScoreEntry=false; sfxWin(); }
+      sfxMenuMove();
+    }
+    if(keys['ArrowLeft']){ keys['ArrowLeft']=false; if(hiCursor>0) hiCursor--; sfxMenuMove(); }
+  } else {
+    if(keys['Enter']||keys[' ']||keys['z']||keys['x']){
+      keys['Enter']=keys[' ']=keys['z']=keys['x']=false;
+      state='menu';
+    }
+  }
+}
+
+function updateScore(){
+  winCelebTimer=Math.max(0,winCelebTimer-1);
+  if(keys['Enter']||keys[' ']||keys['z']||keys['x']){
+    keys['Enter']=keys[' ']=keys['z']=keys['x']=false;
+    if(won){
+      if(wave+1>=MAX_WAVES){
+        // Game complete! go to final screen
+        state='gamecomplete';
+        sfxWin(); sfxWin();
+      } else {
+        wave++; startGame(level,true);
+      }
+    } else {
+      wave=0; state='menu';
+    }
+  }
+}
+
+// ── Draw ─────────────────────────────────────────────────────
+function draw(){
+  if(state==='attract')      drawAttract();
+  else if(state==='menu')        drawMenu();
+  else if(state==='diffconfirm') drawDiffConfirm();
+  else if(state==='waveintro')   drawWaveIntro();
+  else if(state==='game')        drawGame();
+  else if(state==='pause')       drawPause();
+  else if(state==='gameover')    drawGameOver();
+  else if(state==='score')       drawScoreScreen();
+  else if(state==='hiscore')     drawHiScore();
+  else if(state==='gamecomplete') drawGameComplete();
+}
+
+function drawMenu(){
+  cls(DARK_BLUE);
+  rectfill(0,0,127,30,BLACK);
+  [3,15,22,40,55,70,88,100,115,7,33,77].forEach((x,i)=>pset(x,(i*7)%28+1,WHITE));
+  rectfill(0,80,127,127,DARK_GREEN); rectfill(0,78,127,80,GREEN);
+  for(let i=0;i<127;i+=5){ const h=3+Math.sin(i*0.7)*2|0; rectfill(i,78-h,i+3,78,DARK_GREY); pset(i+1,77-h,GREY); }
+  rectfill(18,31,109,77,BROWN); rectfill(18,31,109,31,ORANGE);
+  rectfill(14,5,113,25,BLACK); rect(14,5,113,25,YELLOW); rect(15,6,112,24,ORANGE);
+  print8('ROPE RUN',25,10,YELLOW); print8('COWBOY ESCAPE',19,18,ORANGE);
+  const optCols=[GREEN,YELLOW,RED];
+  ['EASY','MEDIUM','HARD'].forEach((o,i)=>{
+    const y=30+i*14, sel=menuSel===i;
+    rectfill(20,y-1,107,y+7,sel?optCols[i]:BLACK);
+    if(sel) rect(19,y-2,108,y+8,WHITE);
+    print8(sel?'> '+o:o,26,y,sel?BLACK:optCols[i]);
+  });
+  const mapY=82;
+  if(mapMenuActive){
+    print8('MAP SELECT',18,mapY,YELLOW);
+    MAPS.forEach((m,i)=>{
+      const y=mapY+10+i*10;
+      const sel = mapSel===i;
+      if(sel) rectfill(20,y-1,107,y+7,ORANGE);
+      if(sel) rect(19,y-2,108,y+8,WHITE);
+      print8(sel?'> '+m.name:m.name,22,y,sel?BLACK:WHITE);
+    });
+    print8('TAB: CLOSE',14,118,GREY);
+  } else {
+    rectfill(20,mapY-1,107,mapY+7,BLACK);
+    print8('MAP: '+MAPS[mapSel].name,18,mapY,WHITE);
+    print8('TAB: MAP PICK',14,94,DARK_GREY);
+    print8('UP/DOWN: SELECT',14,104,GREY);
+    print8('ENTER: START',14,114,GREY);
+  }
+}
+
+function drawGame(){
+  const cy=camY|0;
+
+  // Sky + stars
+  rectfill(0,0,127,12,DARK_BLUE);
+  [10,30,50,70,90,110].forEach(x=>pset(x,3,WHITE));
+
+  // Dirt
+  rectfill(18,12,109,127,BROWN);
+
+  // Side borders
+  rectfill(0,0,17,127,DARK_GREEN); rectfill(110,0,127,127,DARK_GREEN);
+  rectfill(16,0,18,127,DARK_GREY); rectfill(109,0,111,127,DARK_GREY);
+
+  // Crowd — uses globalFrame so animation doesn't reset each wave (FIX 10)
+  const cCols=[RED,ORANGE,PINK,BLUE,GREEN,YELLOW];
+  for(let row=0;row<9;row++){
+    for(let col=0;col<2;col++){
+      drawCrowdFigure(col*8+1,  12+row*13, cCols[(row+col*3+(globalFrame/20|0))%6]);
+      drawCrowdFigure(col*8+111,12+row*13, cCols[(row+col*2+(globalFrame/20|0)+3)%6]);
+    }
+    if(globalFrame%40<10){ pset(2+Math.floor(row/2)*4,12+row*13-1,YELLOW); pset(114+Math.floor(row/2)*2,12+row*13-1,YELLOW); }
+  }
+
+  // Finish line
+  const fy=(FINISH_Y-cy)|0;
+  if(fy>8&&fy<128){
+    rectfill(18,fy,109,fy+2,WHITE);
+    for(let x=18;x<110;x+=4) rectfill(x,fy,x+1,fy+2,RED);
+    if(fy>14) print8('FINISH',47,fy-6,YELLOW);
+    rectfill(18,fy-4,19,fy+4,WHITE); rectfill(108,fy-4,109,fy+4,WHITE);
+  }
+  // Arrow when finish off-screen
+  if(fy<=12&&globalFrame%16<8){
+    for(let i=0;i<5;i++) pset(63,13+i,YELLOW);
+    pset(61,15,YELLOW); pset(62,14,YELLOW); pset(64,14,YELLOW); pset(65,15,YELLOW);
+  }
+
+  // Dirt texture — FIX 9: always-positive modulo
+  const texBase=cy>>1;
+  [20,35,50,65,80,95].forEach((x,i)=>{
+    const raw=30+i*19-texBase;
+    const ty=((raw%115)+115)%115+12;
+    if(ty>12&&ty<127){ pset(x+2,ty,DARK_GREY); pset(x+6,ty+6,ORANGE); }
+  });
+
+  // Start label near spawn
+  const startSY=(SPAWN_Y+30-cy)|0;
+  if(startSY>12&&startSY<126) print8('START',46,startSY,YELLOW);
+
+  // Walls
+  wallRects.forEach(w=>{
+    const sy=(w.y1-cy)|0, ey=(w.y2-cy)|0;
+    if(ey<12||sy>127) return;
+    rectfill(w.x1,sy,w.x2,ey,w.col);
+    rect(w.x1,sy,w.x2,ey,DARK_GREY);
+    pset(((w.x1+w.x2)/2)|0,((sy+ey)/2)|0,WHITE);
+  });
+
+  // Ropers + lassos
+  ropers.forEach(r=>{
+    const sY=(r.y-cy)|0;
+    if(sY>150||sY<-30) return;
+
+    drawRoper(r.x,sY,r.col,r.lassoMode==='spin',r.flip);
+
+    const handX=(r.x+(r.flip?1:6))|0;
+    const handY=(sY+3)|0;
+    const tx=r.ropeX|0;
+    const ty=(r.ropeY-cy)|0;
+
+    if(r.lassoMode==='spin'){
+      const lx=handX+(r.flip?-3:3), ly=sY-2;
+      const ra=2+Math.abs(Math.sin(r.spinAngle))*1.5;
+      for(let a=0;a<Math.PI*2;a+=0.3){
+        pset((lx+Math.cos(a+r.spinAngle)*ra)|0,    (ly+Math.sin(a+r.spinAngle)*ra*0.4)|0,    YELLOW);
+        pset((lx+Math.cos(a+r.spinAngle)*(ra-1))|0,(ly+Math.sin(a+r.spinAngle)*(ra-1)*0.4)|0,ORANGE);
+      }
+      line(handX,handY,lx,ly,ORANGE);
+    } else {
+      let px2=handX, py2=handY;
+      for(let s=1;s<=8;s++){
+        const t=s/8;
+        const droop=Math.sin(t*Math.PI)*3*(r.lassoMode==='retract'?-1:1);
+        const nx2=(handX+(tx-handX)*t)|0, ny2=(handY+(ty-handY)*t+droop)|0;
+        line(px2,py2,nx2,ny2,s%2===0?YELLOW:ORANGE);
+        px2=nx2; py2=ny2;
+      }
+      for(let a=0;a<Math.PI*2;a+=0.4) pset((tx+Math.cos(a+r.spinAngle)*2)|0,(ty+Math.sin(a+r.spinAngle)*1.2)|0,YELLOW);
+    }
+  });
+
+  // Player
+  drawPlayer(px_|0,(py_-cy+jumpY)|0,pframe,invTimer>0);
+
+  // HUD
+  rectfill(0,0,127,11,BLACK); rectfill(0,11,127,11,DARK_GREY);
+  print8('LIFE:',1,2,WHITE);
+  for(let i=0;i<3;i++) print8(i<lives?'♥':'.',27+i*6,2,i<lives?RED:DARK_GREY);
+  print8(scoreStr(score),50,2,YELLOW);
+  const wLabel=isBossWave?'B'+(wave+1):'W'+(wave+1);
+  print8(wLabel,90,2,isBossWave?(globalFrame%8<4?RED:ORANGE):BLUE);
+  // Hi score tick
+  if(score>hiScore) print8('NEW!',108,2,GREEN);
+  // Danger blink on boss wave
+  if(isBossWave&&globalFrame%20<10) rectfill(0,11,127,12,RED);
+
+  // FIX 7: progress bar dot moves UP as player climbs
+  const prog=climbProgress();
+  const barTop=13,barBot=126,barH=barBot-barTop;
+  rectfill(123,barTop,126,barBot,DARK_GREY);
+  const fillH=(prog*barH)|0;
+  if(fillH>0) rectfill(123,barBot-fillH,126,barBot,GREEN);
+  // dot at the leading edge of the fill (top of green = more climbed)
+  const dotY=Math.max(barTop,(barBot-fillH))|0;
+  pset(124,dotY,WHITE); pset(125,dotY,WHITE);
+  // yellow tick at finish
+  pset(124,barTop,YELLOW); pset(125,barTop,YELLOW);
+
+  // Hit flash removed: player is tinted red instead of screen-wide flash
+}
+
+function drawScoreScreen(){
+  cls(DARK_BLUE);
+  [5,18,35,55,75,95,110,22,65,90].forEach((x,i)=>pset(x,(i*9+3)%30,WHITE));
+  rectfill(8,8,119,119,BLACK);
+  rect(8,8,119,119,globalFrame%4<2?YELLOW:ORANGE);
+  rect(9,9,118,118,ORANGE);
+
+  if(won){ print8('YEEHAW!',38,14,YELLOW); print8('YOU ESCAPED!',24,22,GREEN); }
+  else   { print8('ROPED!',42,14,RED);     print8('GOT CAUGHT!',26,22,ORANGE); }
+
+  const sl=Math.max(0,Math.min(3,lives));
+  const stars=won?(level===2?3:level===1?(sl>=2?3:2):(sl===3?3:sl===2?2:1)):Math.max(0,sl-1);
+  print8('RATING:',20,34,WHITE);
+  for(let i=0;i<3;i++) print8('★',56+i*10,34,i<stars?YELLOW:DARK_GREY);
+
+  [['LEVEL:',LEVEL_NAMES[level]],['WAVE:','#'+(wave+1)],
+   ['MAP:',MAPS[currentMap].name.slice(0,7)],['SCORE:',scoreStr(score)],
+   ['LIVES:',safeRepeat('♥',lives)+safeRepeat('.',3-lives)]
+  ].forEach(([l,v],i)=>{
+    const y=46+i*12;
+    rectfill(14,y-1,113,y+7,DARK_BLUE); rect(14,y-1,113,y+7,DARK_GREY);
+    print8(l,17,y,GREY); print8(v,68,y,won?GREEN:RED);
+  });
+
+  if(won){
+    print8('WAVE BONUS:+'+(100*(wave+1)),12,100,YELLOW);
+    if(isBossWave) print8('BOSS BONUS: +500',12,110,RED);
+    else if(wave+1>=MAX_WAVES) print8('GAME CLEAR!!!',20,110,globalFrame%8<4?YELLOW:GREEN);
+    else print8('NEXT: '+MAPS[(currentMap+1)%MAPS.length].name.slice(0,7),12,110,BLUE);
+  }
+  // Wave progress bar at bottom
+  if(won){
+    const wProg=((wave+1)/MAX_WAVES*90)|0;
+    rectfill(14,108,104,111,DARK_GREY);
+    rectfill(14,108,14+wProg,111,wave+1>=MAX_WAVES?YELLOW:GREEN);
+    print8((wave+1)+'/'+MAX_WAVES,106,108,GREY);
+  }
+  print8(won?(wave+1>=MAX_WAVES?'Z: FINAL SCORE':'Z: NEXT WAVE'):'Z: MENU', won?(wave+1>=MAX_WAVES?14:16):22, 119, WHITE);
+
+  // Confetti on win
+  if(winCelebTimer>0){
+    const cc=[YELLOW,GREEN,ORANGE,PINK,BLUE,RED];
+    for(let i=0;i<14;i++){
+      const cx=((i*23+globalFrame*3)%108)+10;
+      const cy=Math.max(12,(20+i*9-(120-winCelebTimer)*2)%110);
+      pset(cx|0,cy|0,cc[i%6]);
+      pset((cx+1)|0,cy|0,cc[(i+1)%6]);
+    }
+  }
+}
+
+// ── Draw: Attract ─────────────────────────────────────────────
+function drawAttract(){
+  cls(BLACK);
+  // Scrolling starfield
+  for(let i=0;i<20;i++){
+    const x=((i*37+globalFrame*(i%3===0?2:1))%128);
+    const y=((i*19+globalFrame)%128);
+    pset(x,y,i%3===0?YELLOW:WHITE);
+  }
+  if(attractPage===0){
+    // Big logo panel
+    rectfill(8,20,119,78,DARK_BLUE);
+    rect(8,20,119,78,globalFrame%8<4?YELLOW:ORANGE);
+    rect(9,21,118,77,DARK_GREY);
+    // Giant R R letters drawn with rects
+    rectfill(18,26,118,28,YELLOW);
+    print8('ROPE RUN',22,32,YELLOW);
+    print8('COWBOY',36,42,ORANGE);
+    print8('ESCAPE!',35,52,RED);
+    // Animated player on logo
+    const px2=60+( Math.sin(globalFrame*0.07)*15)|0;
+    drawPlayer(px2,62,globalFrame%20<10?0:1,false);
+    // Two ropers flanking
+    drawRoper(14,60,ORANGE,globalFrame%16<8,false);
+    drawRoper(104,60,GREEN,globalFrame%16<8,true);
+    // Lasso arc between them and player
+    for(let s=0;s<8;s++){
+      const t=s/8;
+      const lx=(14+(px2-14)*t)|0, ly=(63+Math.sin(t*Math.PI)*-8)|0;
+      pset(lx,ly,s%2===0?YELLOW:ORANGE);
+    }
+    // Press start blink
+    if(globalFrame%16<8) print8('PRESS Z START',18,86,WHITE);
+    print8('HI:'+scoreStr(hiScore),36,96,YELLOW);
+    // Attract subtitle cycling
+    const tips=['TAB: PICK MAP','ARROWS: MOVE','SPACE: JUMP','ESC: MENU BACK'];
+    print8(tips[(globalFrame/60|0)%tips.length],10,108,GREY);
+    print8('C 2025 ROPE RANCH',14,118,DARK_GREY);
+  } else {
+    // Demo hint page
+    rectfill(14,15,113,113,DARK_BLUE);
+    rect(14,15,113,113,BLUE);
+    print8('HOW TO PLAY',20,20,YELLOW);
+    const lines=[
+      ['ARROWS','MOVE UP'],
+      ['SPACE','JUMP'],
+      ['AVOID','LASSOS!'],
+      ['REACH','FINISH'],
+      ['3 LIVES','GOOD LUCK'],
+    ];
+    lines.forEach(([k,v],i)=>{
+      print8(k,18,32+i*14,ORANGE);
+      print8(v,68,32+i*14,WHITE);
+    });
+    if(globalFrame%16<8) print8('PRESS Z',40,106,GREEN);
+  }
+}
+
+// ── Draw: Diff Confirm ────────────────────────────────────────
+function drawDiffConfirm(){
+  drawMenu(); // draw menu underneath
+  // Overlay flash
+  const prog=diffConfirmTimer/DIFF_CONFIRM_DUR;
+  const flash=Math.floor(prog*6)%2===0;
+  const names=['EASY','MEDIUM','HARD'];
+  const cols=[GREEN,YELLOW,RED];
+  rectfill(20,50,107,80,BLACK);
+  rect(20,50,107,80,flash?cols[level]:DARK_GREY);
+  print8('GET READY!',26,55,WHITE);
+  print8(names[level]+' MODE',24,65,cols[level]);
+  // Progress bar
+  const bw=Math.floor(prog*80);
+  rectfill(24,75,103,78,DARK_GREY);
+  rectfill(24,75,24+bw,78,cols[level]);
+}
+
+// ── Draw: Wave Intro ──────────────────────────────────────────
+function drawWaveIntro(){
+  drawGame();
+  // Darken overlay
+  for(let y=0;y<128;y+=2) for(let x=0;x<128;x+=2) pset(x,y,BLACK);
+
+  const prog=Math.min(waveIntroTimer/30,1);
+  const pw=(prog*104)|0;
+  const ox=64-pw/2|0;
+  rectfill(ox,28,ox+pw,100,BLACK);
+  if(pw>20){
+    rect(ox,28,ox+pw,100,isBossWave?RED:YELLOW);
+    rect(ox+1,29,ox+pw-1,99,isBossWave?ORANGE:DARK_GREY);
+  }
+
+  if(waveIntroTimer>15){
+    // Header
+    if(isBossWave){
+      const b=globalFrame%8<4;
+      print8('!! BOSS !!',20,33,b?RED:ORANGE);
+      print8('WAVE '+(wave+1),36,42,b?ORANGE:RED);
+    } else {
+      print8('WAVE '+(wave+1)+' / '+MAX_WAVES,18,33,YELLOW);
+      print8(MAPS[currentMap].name.slice(0,8),20,42,WHITE);
+    }
+
+    // Divider
+    rectfill(ox+4,52,ox+pw-4,53,DARK_GREY);
+
+    // Difficulty stats — this is what shows the escalation!
+    const ropeCount=waveRoperCount();
+    const ropeSpd=waveRopeSpeed();
+    const spinDly=waveSpinDelay();
+    const diffCols=[GREEN,GREEN,YELLOW,YELLOW,ORANGE,ORANGE,RED,RED,RED,RED];
+    const diffWords=['EASY','EASY','NORMAL','NORMAL','HARD','HARD','TOUGH','TOUGH','BRUTAL','BRUTAL'];
+    const diffIdx=Math.min(wave, diffCols.length-1);
+
+    print8('ROPERS:',ox+4, 57, GREY);
+    // draw roper count as little icons
+    for(let i=0;i<ropeCount;i++) print8(i<4?'R':'R', ox+4+(i%4)*16, 65+(i>3?8:0), i===0&&isBossWave?RED:ORANGE);
+    // Actually print the number clearly
+    print8('x'+ropeCount, ox+4+56, 57, ORANGE);
+
+    print8('SPEED:',  ox+4, 74, GREY);
+    // Speed bar
+    const spdW=Math.min((ropeSpd/1.3)*60|0, 60);
+    rectfill(ox+40,75,ox+40+60,79,DARK_GREY);
+    rectfill(ox+40,75,ox+40+spdW,79,diffCols[diffIdx]);
+
+    print8('DIFF:',   ox+4, 83, GREY);
+    print8(diffWords[diffIdx], ox+38, 83, diffCols[diffIdx]);
+
+    // Fire rate indicator
+    print8('RATE:',   ox+4, 91, GREY);
+    const rateBar=Math.min(((220-spinDly)/160)*60|0, 60);
+    rectfill(ox+40,92,ox+40+60,96,DARK_GREY);
+    rectfill(ox+40,92,ox+40+rateBar,96,diffCols[diffIdx]);
+
+    // Skip hint + countdown
+    if(waveIntroTimer>40&&globalFrame%16<8) print8('Z:SKIP',ox+30,102,DARK_GREY);
+    const cd=Math.max(0,Math.ceil((WAVE_INTRO_DUR-waveIntroTimer)/40));
+    if(cd>0) print8(cd+'',60,102,cd===1?RED:cd===2?ORANGE:GREEN);
+  }
+}
+
+// ── Update: Game Complete ─────────────────────────────────────
+let gameCompleteTimer=0;
+function updateGameComplete(){
+  gameCompleteTimer++;
+  if(keys['Enter']||keys[' ']||keys['z']||keys['x']){
+    keys['Enter']=keys[' ']=keys['z']=keys['x']=false;
+    // check hi score then go to hiscore or menu
+    if(score>hiScore){
+      hiScore=score; hiScoreEntry=true;
+      hiName=['A','A','A']; hiCursor=0;
+      state='hiscore';
+    } else {
+      wave=0; state='attract'; attractTimer=0;
+    }
+  }
+}
+
+// ── Draw: Game Complete ───────────────────────────────────────
+function drawGameComplete(){
+  cls(BLACK);
+  // Rainbow starfield
+  const rainbowCols=[RED,ORANGE,YELLOW,GREEN,BLUE,PINK];
+  for(let i=0;i<30;i++){
+    const x=((i*41+globalFrame*2)%126)+1;
+    const y=((i*29+globalFrame)%126)+1;
+    pset(x,y,rainbowCols[(i+globalFrame/8|0)%6]);
+  }
+
+  // Big gold panel
+  rectfill(6,6,121,121,BLACK);
+  const bc=globalFrame%6;
+  rect(6,6,121,121,[YELLOW,ORANGE,YELLOW,GREEN,YELLOW,ORANGE][bc]);
+  rect(7,7,120,120,DARK_GREY);
+  rect(8,8,119,119,[ORANGE,YELLOW,ORANGE,YELLOW,ORANGE,GREEN][bc]);
+
+  // Title
+  print8('YOU WIN!',30,13,globalFrame%8<4?YELLOW:ORANGE);
+  print8('ESCAPED ALL',20,22,GREEN);
+  print8(MAX_WAVES+' WAVES!',28,30,GREEN);
+
+  // Stars — all 3
+  print8('RATING:',20,40,WHITE);
+  const showStars=Math.min(3, Math.floor(gameCompleteTimer/20));
+  for(let i=0;i<3;i++) print8('★',56+i*10,40,i<showStars?YELLOW:DARK_GREY);
+
+  // Score breakdown
+  rectfill(12,52,115,52,DARK_GREY);
+  const rows=[
+    ['LEVEL:',   LEVEL_NAMES[level],         WHITE],
+    ['WAVES:',   MAX_WAVES+' / '+MAX_WAVES,  GREEN],
+    ['SCORE:',   scoreStr(score),             YELLOW],
+    ['LIVES:',   safeRepeat('♥',lives)+safeRepeat('.',3-lives), RED],
+    ['BEST:',    scoreStr(Math.max(score,hiScore)), ORANGE],
+  ];
+  rows.forEach(([l,v,vc],i)=>{
+    const y=56+i*11;
+    rectfill(14,y-1,113,y+7, i%2===0?DARK_BLUE:BLACK);
+    rect(14,y-1,113,y+7,DARK_GREY);
+    print8(l,17,y,GREY);
+    print8(v,70,y,vc);
+  });
+
+  // Animated player celebrating at bottom
+  const celebX=(60+Math.sin(gameCompleteTimer*0.15)*12)|0;
+  drawPlayer(celebX,106,globalFrame%10<5?0:1,false);
+  // Confetti forever
+  const cc=[YELLOW,GREEN,ORANGE,PINK,BLUE,RED];
+  for(let i=0;i<18;i++){
+    const cx=((i*23+globalFrame*3)%108)+10;
+    const cy=((globalFrame*2+i*17)%100)+10;
+    pset(cx|0,cy|0,cc[i%6]);
+    pset((cx+1)|0,cy|0,cc[(i+3)%6]);
+  }
+
+  if(globalFrame%16<8) print8(score>hiScore?'Z: ENTER NAME':'Z: TITLE',score>hiScore?12:30,116,WHITE);
+}
+
+// ── Draw: Pause ───────────────────────────────────────────────
+function drawPause(){
+  drawGame(); // background
+  // Semi-transparent overlay via alternating pixel pattern
+  for(let y=0;y<128;y++) for(let x=(y%2);x<128;x+=2) pset(x,y,BLACK);
+  rectfill(24,34,103,94,BLACK);
+  rect(24,34,103,94,pauseBlinkTimer%8<4?YELLOW:WHITE);
+  print8('PAUSED',37,40,YELLOW);
+  rectfill(28,52,99,60,pauseSel===0?YELLOW:BLACK);
+  print8('RESUME',32,53,pauseSel===0?BLACK:WHITE);
+  rectfill(28,64,99,72,pauseSel===1?RED:BLACK);
+  print8('QUIT',46,65,pauseSel===1?BLACK:RED);
+  print8('UP/DN SELECT',22,80,DARK_GREY);
+  print8('Z:CONFIRM',32,88,DARK_GREY);
+}
+
+// ── Draw: Game Over ───────────────────────────────────────────
+function drawGameOver(){
+  cls(BLACK);
+  // Flicker red scanlines
+  if(gameOverTimer<40){
+    for(let y=0;y<128;y+=3) rectfill(0,y,127,y+1,RED);
+  }
+  // Stars
+  for(let i=0;i<12;i++) pset(((i*31+globalFrame)%128),(i*19)%128,DARK_GREY);
+
+  const shake=(gameOverTimer<20)?(Math.random()*4-2|0):0;
+
+  rectfill(10,30+shake,117,90+shake,BLACK);
+  rect(10,30+shake,117,90+shake,RED);
+  rect(11,31+shake,116,89+shake,DARK_GREY);
+
+  const blink=globalFrame%8<4;
+  print8('GAME',26+shake,38+shake,blink?RED:ORANGE);
+  print8('OVER',72+shake,38+shake,blink?ORANGE:RED);
+
+  // Dead player spinning
+  const spin=Math.floor((90-playerDeadAnim)/8)%2;
+  if(playerDeadAnim>0) drawPlayer(57,54+shake,spin,true);
+  else rectfill(54,54,70,74,RED);
+
+  print8('SCORE:'+scoreStr(score),14,76+shake,WHITE);
+  print8('BEST :'+scoreStr(hiScore),14,84+shake,YELLOW);
+
+  if(gameOverTimer>80&&globalFrame%16<8) print8('INSERTING...',18,96,DARK_GREY);
+
+  // Falling score digits (confetti-like)
+  for(let i=0;i<6;i++){
+    const cx=((i*23+gameOverTimer*2)%108)+10;
+    const cy=((gameOverTimer*1.5+i*17)%70)+20;
+    pset(cx|0,cy|0,[RED,ORANGE,YELLOW,GREEN,BLUE,PINK][i]);
+  }
+}
+
+// ── Draw: Hi Score ────────────────────────────────────────────
+function drawHiScore(){
+  cls(DARK_BLUE);
+  for(let i=0;i<16;i++) pset(((i*11+globalFrame)%126)+1,(i*17)%126,i%2===0?YELLOW:ORANGE);
+  rectfill(10,10,117,118,BLACK);
+  rect(10,10,117,118,YELLOW);
+  rect(11,11,116,117,ORANGE);
+
+  print8('NEW RECORD!',20,16,YELLOW);
+  print8(scoreStr(score),44,26,GREEN);
+
+  if(hiScoreEntry){
+    print8('ENTER NAME:',20,40,WHITE);
+    // 3 letter slots
+    for(let i=0;i<3;i++){
+      const lx=32+i*22;
+      const sel=hiCursor===i;
+      if(sel) rectfill(lx-1,50,lx+11,60,YELLOW);
+      print8(hiName[i],lx,51,sel?BLACK:WHITE);
+      if(sel&&globalFrame%16<8) rectfill(lx,61,lx+9,62,YELLOW);
+    }
+    print8('UP/DN:CHANGE',14,70,GREY);
+    print8('RIGHT/Z:NEXT',14,80,GREY);
+    print8('LEFT:BACK',14,90,DARK_GREY);
+  } else {
+    print8(hiName.join('')+' '+scoreStr(score),24,50,YELLOW);
+    print8('HALL OF FAME',20,66,ORANGE);
+    // Show score bar
+    rectfill(20,78,107,84,DARK_GREY);
+    rectfill(20,78,20+Math.min(87,score/10|0),84,GREEN);
+    if(globalFrame%16<8) print8('PRESS Z',36,96,WHITE);
+    print8('THANKS COWBOY!',14,108,GREY);
+  }
+}
+
+// ── Buttons ──────────────────────────────────────────────────
+document.getElementById('btnSfx').onclick=()=>{
+  ensureAudio(); sfxOn=!sfxOn;
+  document.getElementById('btnSfx').textContent=sfxOn?'♪ SFX ON':'♪ SFX OFF';
+  if(sfxOn&&state==='game') startCrowd(); else stopCrowd();
+};
+document.getElementById('btnMenu').onclick=()=>{ stopCrowd(); wave=0; state='attract'; attractTimer=0; };
+
+// Touch controls
+let touchStart={x:0,y:0};
+C.addEventListener('touchstart',e=>{ ensureAudio(); const t=e.touches[0]; touchStart={x:t.clientX,y:t.clientY}; },{passive:true});
+C.addEventListener('touchend',e=>{
+  const t=e.changedTouches[0], dx=t.clientX-touchStart.x, dy=t.clientY-touchStart.y;
+  const ad=Math.abs(dx), bd=Math.abs(dy);
+  if(ad<5&&bd<5){ keys['z']=true; setTimeout(()=>keys['z']=false,100); }
+  else if(ad>bd){ keys[dx>0?'ArrowRight':'ArrowLeft']=true; setTimeout(()=>{keys['ArrowRight']=keys['ArrowLeft']=false;},150); }
+  else          { keys[dy>0?'ArrowDown':'ArrowUp']=true;    setTimeout(()=>{keys['ArrowDown']=keys['ArrowUp']=false;},150); }
+},{passive:true});
+
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
